@@ -1,20 +1,16 @@
-# vision-relay
+# vision-relay-mcp
 
 An MCP stdio server that lets an agent read images — screenshots, logs,
 diagrams, photos — and get their content back as text.
 
 The agent running in this environment can't see pixels. This tool turns an
-image into text by way of one or more of three backends:
+image into text by way of an OpenRouter vision model (default
+`nvidia/nemotron-3.5-super-vl:free`).
 
-| backend     | what it does                                                | how the model is provided                                                  |
-|-------------|------------------------------------------------------------|----------------------------------------------------------------------------|
-| `ocr`       | extracts the text in the image                              | local easyocr, models stored in `~/.data/vision_model/`                    |
-| `local`     | describes the image                                         | Ollama serving a vision model (default `qwen2.5vl:7b`) on 127.0.0.1:11434  |
-| `openrouter`| describes the image                                         | OpenRouter, default model `nvidia/nemotron-3.5-super-vl:free` (remote, needs a key) |
-
-`backend="auto"` (the default) tries `local` → `ocr` → `openrouter` and says
-in the output which one answered. `backend="all"` runs every backend and
-reports each section separately.
+One backend: the OpenRouter provider and key this environment already uses
+(`openrouter_api_key` in the environment, or the key file the opencode config
+references at `~/.config/opencode/openrouter-api-key.txt`). The key is never
+baked into the repo.
 
 ## Install
 
@@ -22,64 +18,33 @@ reports each section separately.
 mkdir -p ~/.tools/vision-relay
 cd ~/.tools/vision-relay
 uv venv --system-site-packages venv
-uv pip install --python venv/bin/python3 'mcp<2' easyocr pillow
+uv pip install --python venv/bin/python3 'mcp<2' pillow
 ```
-
-Optional, for the local vision backend: `ollama pull qwen2.5vl:7b`
-(about 6 GB). Ollama models live in `~/.ollama/models` (the standard Ollama
-layout) because the running `ollama.service` serves from there.
 
 ## Wire into opencode
 
-Add a `vision` entry to the `mcp` section of `~/.config/opencode/opencode.json`
-(see the config's schema; the tools are then available as `vision_describe_image`):
-
-```jsonc
-{
-  "mcp": {
-    "vision": {
-      "type": "local",
-      "command": ["/absolute/path/to/venv/bin/python3", "/absolute/path/to/vision_server.py"],
-      "protocol": "legacy"
-    }
-  }
-}
+```sh
+opencode mcp add vision --global -- /absolute/path/to/venv/bin/python3 /absolute/path/to/vision_server.py
 ```
 
-Do **not** paste the API key into that file or anywhere in the repo.
+Then set `"protocol": "legacy"` on the `vision` entry in `~/.config/opencode/opencode.json`
+(classic-era MCP server — avoids the slow 2026-07-28 probe).
 
-## OpenRouter backend
-
-Reads the key from `~/.config/opencode/openrouter-api-key.txt` (the same file
-the `openrouter` provider already uses). It is never baked into the repo. To
-override, set `OPENROUTER_KEY_FILE`, `OPENROUTER_URL`, `OPENROUTER_MODEL`,
-`OLLAMA_URL`, `OLLAMA_VISION_MODEL`, or `VISION_MODEL_DIR` as environment
-variables.
-
-## Model storage
-
-OCR models live in `~/.data/vision_model/`. Keep it separate from the code
-folder so the repo stays code-only and the model cache survives a cleanup of
-`~/.tools`. Ollama models live in `~/.ollama/models` (the standard layout the
-running Ollama service serves from); this tool does not override that path
-without changing the systemd unit.
-
-Nothing in this repo contains personal information: no API keys, no account
-data, no private paths.
+The tool is then available as `vision_describe_image`.
 
 ## Tool
 
-`describe_image(image_path, backend="auto", prompt="...")`
+`describe_image(image_path, prompt="...")`
 
 - `image_path` — absolute path (or `~`-prefixed) to an image.
-- `backend` — `auto` | `all` | `ocr` | `local` | `openrouter`.
-- `prompt` — question for the vision backends. OCR ignores it and reports the
-  text in the image.
+- `prompt` — question to ask the vision model. Default: "Describe everything
+  you see in this image in as much detail as you can."
 
 ## Reliability notes
 
-- easyocr loads lazily on first OCR call and prints nothing to stdout
-  (stdout is the MCP protocol channel).
-- Local/OpenRouter backends read the key file on every call, so rotating the
-  key does not require a restart.
-- First OCR call is slow (downloads ~150 MB of models on first run).
+- The OpenRouter key is read on every call (env first, then the key file), so
+  rotating the key needs no restart.
+- If the provider is down or unreachable, the tool reports the upstream error
+  rather than pretending to be done.
+- Nothing in this repo contains personal information: no API keys, no account
+  data, no private paths.
