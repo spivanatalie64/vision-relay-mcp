@@ -28,7 +28,7 @@ import urllib.request
 import urllib.error
 from pathlib import Path
 
-# Ollama is a local service owned by Natalie; don't move it around.
+# Ollama is a local service in this setup; don't move it around.
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434")
 OLLAMA_VISION_MODEL = os.environ.get("OLLAMA_VISION_MODEL", "qwen2.5vl:7b")
 # The OCR models live in this folder rather than inside the repo, so the
@@ -160,7 +160,6 @@ def _backend_openrouter(image_path: str, prompt: str) -> str:
             headers={
                 "Authorization": f"Bearer {key}",
                 "Content-Type": "application/json",
-                "HTTP-Referer": "https://acreetionos.org",
                 "X-Title": "vision-relay",
             },
         )
