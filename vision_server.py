@@ -2,22 +2,23 @@
 """vision-relay — read a screenshot/image, return what it says.
 
 An MCP stdio server exposing one tool, describe_image, which sends the
-image to an OpenRouter vision model (default nvidia/nemotron-3.5-super-vl:free)
-and returns the model's description as text.
+image to an NVIDIA vision model (native Build/Inference API) and returns
+the model's description as text.
 
 Why this exists: the agent running in this environment can't see pixels.
 Panels, terminal screenshots, and logs pasted into a transcript are
 fine to handle by text - so this tool turns images into that text.
 
-The provider and key are the ones this environment already uses: the
-OpenRouter endpoint and the openrouter_api_key from this process's
-environment, falling back to the key file the opencode config already
-references. The key is never baked into the repo.
+This server runs on ssh-us, where the NVIDIA token (NGI_enable) lives.
+It is never baked into the repo. The key is read on every call: the
+environment first, then the NGI_enable assignment in ~/.bashrc, parsed
+the way it's written there (never printed, never returned to callers).
 """
 
 from __future__ import annotations
 
 import base64
+import binascii
 import io
 import json
 import os
@@ -27,30 +28,65 @@ from pathlib import Path
 
 DEFAULT_PROMPT = "Describe everything you see in this image in as much detail as you can."
 
-OPENROUTER_URL = os.environ.get("OPENROUTER_URL", "https://openrouter.ai/api/v1/chat/completions")
-OPENROUTER_MODEL = os.environ.get("OPENROUTER_MODEL", "nvidia/nemotron-3.5-super-vl:free")
-# The key file is the one the opencode config points at; same secret, same
-# place it lives today. It is read on every call, never cached in the repo.
-OPENROUTER_KEY_FILE = Path(os.path.expanduser(
-    os.environ.get("OPENROUTER_KEY_FILE", "~/.config/opencode/openrouter-api-key.txt")))
+NVIDIA_URL = os.environ.get("NVIDIA_URL", "https://integrate.api.nvidia.com/v1/chat/completions")
+NVIDIA_MODEL = os.environ.get("NVIDIA_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b")
+# The model list endpoint found the native equivalent of the model the
+# project used before (nvidia/nemotron-3.5-super-vl:free on OpenRouter).
+# Overridable so a cheaper or different VL model can be swapped in
+# without a code change.
 
 
-def _load_openrouter_key() -> str | None:
-    # the env var is what this session runs on; the file is the same key
-    # for any other MCP client that doesn't inherit the env.
-    env_key = os.environ.get("openrouter_api_key") or os.environ.get("OPENROUTER_API_KEY")
+def _load_key() -> str | None:
+    # the env var is what an interactive shell sources; the file fallback
+    # is for the MCP launch which runs with a bare environment. Neither
+    # is ever printed or returned to the caller.
+    env_key = os.environ.get("NGI_enable")
     if env_key and env_key.strip():
         return env_key.strip()
-    if OPENROUTER_KEY_FILE.exists():
-        key = OPENROUTER_KEY_FILE.read_text(encoding="utf-8").strip()
-        if key:
-            return key
+    try:
+        for line in Path.home().joinpath(".bashrc").read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line.startswith("NGI_enable="):
+                val = line.split("=", 1)[1].strip().strip("'\"")
+                if val:
+                    return val
+    except Exception:
+        pass
     return None
 
 
-def _image_as_png_b64(image_path: str) -> str:
+def _load_image_from_base64(b64: str) -> tuple[bytes, str]:
+    # Accept raw base64 or a data: URI. The content arrives with the call
+    # because this server runs on ssh-us while the screenshots live on
+    # the local machine; decoding here keeps a plain path out of the way.
+    s = b64.strip()
+    if s.startswith("data:"):
+        # data:image/png;base64,<payload>
+        try:
+            _, payload = s.split(",", 1)
+            s = payload
+        except ValueError:
+            raise ValueError("unreadable data URI")
+    try:
+        data = base64.b64decode(s, validate=True)
+    except binascii.Error as e:
+        raise ValueError(f"bad base64: {e}")
+    return data, "png"
+
+
+def _load_image_from_path(image_path: str) -> tuple[bytes, str]:
+    path = Path(os.path.expanduser(image_path))
+    if not path.is_file():
+        raise FileNotFoundError(f"image not found: {path}")
+    return path.read_bytes(), "png"
+
+
+def _image_as_png_b64(data: bytes, fmt: str) -> str:
+    # Re-encode through PIL so anything the model dislikes (palette,
+    # alpha, odd sizes) is normalized to PNG RGB — same behavior the
+    # OpenRouter backend had, kept for consistency.
     from PIL import Image
-    with Image.open(image_path) as im:
+    with Image.open(io.BytesIO(data)) as im:
         if im.mode != "RGB":
             im = im.convert("RGB")
         if max(im.size) > 1024:
@@ -60,33 +96,44 @@ def _image_as_png_b64(image_path: str) -> str:
         return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
-def describe_image_impl(image_path: str, prompt: str) -> str:
-    path = Path(os.path.expanduser(image_path))
-    if not path.is_file():
-        return f"(image not found: {path})"
-
-    from PIL import Image
+def describe_image_impl(image_path: str, image_base64: str, prompt: str) -> str:
+    # Resolve the image: path wins (file already on this server); otherwise
+    # decode the base64 payload that rode in with the call.
     try:
-        im = Image.open(path)
-        dims = im.size
-        im.close()
+        if image_path and image_path.strip():
+            raw, _ = _load_image_from_path(image_path)
+            source = f"path: {image_path}"
+        elif image_base64 and image_base64.strip():
+            raw, _ = _load_image_from_base64(image_base64)
+            source = "base64: inline content"
+        else:
+            return "(no image given: pass image_path (ssh-us path) or image_base64 (content))"
+    except FileNotFoundError as e:
+        return f"({e})"
+    except Exception as e:
+        return f"(image unreadable: {type(e).__name__}: {e})"
+
+    try:
+        from PIL import Image
+        with Image.open(io.BytesIO(raw)) as im:
+            dims = im.size
     except Exception as e:
         return f"(image unreadable: {type(e).__name__}: {e})"
 
     prompt = prompt.strip() or DEFAULT_PROMPT
 
-    key = _load_openrouter_key()
+    key = _load_key()
     if not key:
-        return (f"(openrouter: no key - set openrouter_api_key in the environment, or put the "
-               f"key at {OPENROUTER_KEY_FILE})")
+        return ("(nvidia: no key - set NGI_enable in the environment, or add the "
+               "NGI_enable assignment to ~/.bashrc on ssh-us)")
 
     try:
-        b64 = _image_as_png_b64(str(path))
+        b64 = _image_as_png_b64(raw, "png")
     except Exception as e:
         return f"(image unreadable: {type(e).__name__}: {e})"
 
     payload = {
-        "model": OPENROUTER_MODEL,
+        "model": NVIDIA_MODEL,
         "messages": [{
             "role": "user",
             "content": [
@@ -97,12 +144,11 @@ def describe_image_impl(image_path: str, prompt: str) -> str:
         "max_tokens": 1024,
     }
     req = urllib.request.Request(
-        OPENROUTER_URL,
+        NVIDIA_URL,
         data=json.dumps(payload).encode("utf-8"),
         headers={
             "Authorization": f"Bearer {key}",
             "Content-Type": "application/json",
-            "X-Title": "vision-relay",
         },
     )
     try:
@@ -113,17 +159,17 @@ def describe_image_impl(image_path: str, prompt: str) -> str:
             body = e.read().decode("utf-8", errors="replace")[:500]
         except Exception:
             body = ""
-        return f"(openrouter: HTTP {e.code}: {body})"
+        return f"(nvidia: HTTP {e.code}: {body})"
     except Exception as e:
-        return f"(openrouter: {type(e).__name__}: {e})"
+        return f"(nvidia: {type(e).__name__}: {e})"
 
     text = ((data.get("choices") or [{}])[0].get("message") or {}).get("content", "")
     if not text and data.get("error"):
-        return f"(openrouter: {data['error']})"
+        return f"(nvidia: {data['error']})"
     if not text:
-        return "(openrouter: model returned no text)"
+        return "(nvidia: model returned no text)"
 
-    return f"# vision-relay — {path.name} ({dims[0]}x{dims[1]})\n\n{text.strip()}"
+    return f"# vision-relay — {source} ({dims[0]}x{dims[1]})\n\n{text.strip()}"
 
 
 def main() -> None:
@@ -132,18 +178,22 @@ def main() -> None:
     mcp_server = FastMCP("vision-relay")
 
     @mcp_server.tool()
-    def describe_image(image_path: str, prompt: str = DEFAULT_PROMPT) -> str:
+    def describe_image(image_path: str = "", image_base64: str = "", prompt: str = DEFAULT_PROMPT) -> str:
         """Read an image (screenshot, photo, diagram) and return its content as text.
 
-        Sends the image to the OpenRouter vision model this environment uses
-        (default nvidia/nemotron-3.5-super-vl:free) and returns the model's
-        description.
+        Sends the image to the NVIDIA vision model (native Build/Inference
+        API, default nvidia/nemotron-3.5-super-vl-120b-a12b) and returns
+        the model's description.
 
         Args:
-            image_path: absolute path (or ~) to an image file.
+            image_path: path on ssh-us to an image file (for images already
+                on ssh-us).
+            image_base64: the image as base64 content (or a data: URI).
+                Use this for screenshots on this machine — the file never
+                leaves this machine except inside this call.
             prompt: optional question to ask about the image.
         """
-        return describe_image_impl(image_path, prompt)
+        return describe_image_impl(image_path, image_base64, prompt)
 
     mcp_server.run(transport="stdio")
 
